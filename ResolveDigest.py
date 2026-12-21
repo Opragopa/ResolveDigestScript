@@ -274,7 +274,7 @@ def run() -> None:
         adapter.set_resolve_instance(host)
         current_timeline_composition = adapter.current_timeline_composition
         stage = "Проверка проекта и Fusion-композиции"
-        comp = current_timeline_composition()
+        comp = current_timeline_composition(optional=True)
         stage = "Настройки выпуска"
         options = _ask_options(comp)
         while options and options.get("action") == "check_updates":
@@ -283,6 +283,10 @@ def run() -> None:
                 return
             options = _ask_options(comp)
         if not options:
+            return
+        if options.get("action") == "edit_gaps":
+            stage = "Отступы в Edit"
+            subprocess.Popen(["pythonw.exe", "-m", "resolve_digest.gaps"], cwd=script_directory)
             return
         stage = "Открытие окна прогресса"
         progress = create_progress()
@@ -295,13 +299,18 @@ def run() -> None:
         if clip_name:
             comp = current_timeline_composition(clip_name)
         stage = "Проверка шаблона Fusion"
-        adapter.validate_composition(comp)
         gap = float(options.get("body_gap_pixels", BODY_GAP_PIXELS))
         if options.get("layout_only", False):
+            if not comp:
+                raise RuntimeError("Для перевёрстки откройте готовый выпуск на V1.")
+            adapter.validate_composition(comp)
             stage = "Обновление Fusion-композиции"
             progress.update(30, "Верстка текста в границах фото", "Отступ: {:g} px".format(gap), cancellable=False)
             adapter.reflow_composition(comp, gap)
-            progress.finish("success", "Отступы и границы текста обновлены", "Отступ title → body: {:g} px".format(gap))
+            progress.finish("success", "Отступы и границы текста обновлены",
+                            "Общий отступ: {:g} px.\n"
+                            "Настройка в {}".format(gap, "Edit → Inspector → Title → Controls"
+                                                    if comp.FindTool("DigestTitle") else "Fusion → DigestLayout → Digest"))
             return
         docx_path = Path(options["docx"])
         if not docx_path.is_file():
@@ -309,6 +318,9 @@ def run() -> None:
         stage = "Чтение DOCX"
         progress.update(5, stage, docx_path.name)
         articles = parse_docx(docx_path)
+        from resolve_digest.inspector import target_composition
+        initial = adapter.current_project().GetCurrentTimeline()
+        timeline_id = initial.GetUniqueId() if initial else ""
         stage = "Подготовка папки изображений"
         cache = digest_output_directory(docx_path)
         progress.update(8, stage, str(cache))
@@ -336,11 +348,17 @@ def run() -> None:
                             + "\n\n".join(failures) + "\n\nОтчёт: " + str(report) + "\n\n" + delivery,
                             output_dir=cache, report_path=report)
             return
-        stage = "Обновление Fusion-композиции"
+        stage = "Создание титра с отступами в Inspector"
         # Cancellation stops at this boundary: don't interrupt a partial edit.
-        progress.update(95, stage, "Запись текста и изображений. Дождитесь завершения.", cancellable=False)
+        progress.update(92, stage, "Подготовка таймлайна выпуска", cancellable=False)
+        comp = target_composition(docx_path, clip_name, timeline_id)
+        stage = "Обновление Fusion-композиции"
+        progress.update(95, stage, "Локальная проверка переносов и запись фотографий", cancellable=False)
         adapter.update_composition(comp, downloaded, body_gap_pixels=gap, constrain_to_photo=True)
-        progress.finish("success", "Готово: пять новостей обновлены", "Рендер запустите в Deliver вручную.\nИзображения: " + str(cache),
+        progress.finish("success", "Готово: пять новостей обновлены",
+                        "Таймлайн: " + adapter.current_project().GetCurrentTimeline().GetName() +
+                        "\nОтступы в Edit → Inspector → Video → Title → Controls\n"
+                        "Рендер запустите в Deliver вручную.\nИзображения: " + str(cache),
                         output_dir=cache, report_path=report)
     except cancelled_errors:
         try:

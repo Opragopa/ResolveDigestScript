@@ -80,7 +80,7 @@ class PhotoLayoutTests(unittest.TestCase):
         self.assertAlmostEqual(title.Output.DataWindow[2]-body_top, 100, places=6)
 
     def test_overflow_does_not_shrink_fonts_or_move_title(self):
-        comp = photo_comp(body_height=1200)
+        comp = photo_comp(body_height=1450)
         title, body = comp.nodes['title_01'], comp.nodes['body_01']
         original_title, original_body = dict(title.values), dict(body.values)
         with self.assertRaisesRegex(ResolveUpdateError, 'не помещается'):
@@ -96,10 +96,49 @@ class PhotoLayoutTests(unittest.TestCase):
         static.Output.GetDoD=lambda *args:[0,100,500,900]
         self.assertEqual(photo_vertical_limits(comp,1,2160),(680,1480))
 
-    def test_gap_larger_than_photo_is_an_error(self):
-        comp=photo_comp()
-        with self.assertRaisesRegex(ResolveUpdateError,'не помещается'):
-            fit_photo_text_pair(comp,comp.nodes['title_01'],comp.nodes['body_01'],1,1600)
+    def test_large_gap_stops_at_photo_edge_without_moving_title(self):
+        comp = photo_comp(body_height=1200)
+        before = dict(comp.nodes['title_01'].values)
+        reflow_composition(comp, 300)
+        self.assertAlmostEqual(comp.nodes['body_01'].Output.GetDoD(14)[1], 400, places=5)
+        self.assertEqual(comp.nodes['title_01'].values, before)
+
+    def test_short_photo_uses_frame_for_entire_digest(self):
+        comp = photo_comp()
+        comp.nodes[PHOTO_BRANCHES[0][0]].Output.GetDoD = lambda *args: [0, 1200, 1800, 1900]
+        reflow_composition(comp, 100)
+        for i in range(1, 6):
+            title = comp.nodes[f'title_{i:02d}']
+            body = comp.nodes[f'body_{i:02d}']
+            self.assertAlmostEqual(title.Output.GetDoD(14)[1] - body.Output.GetDoD(14)[3], 100)
+            self.assertEqual(title.GetInput('Center')[2], .615)
+
+    def test_macro_drives_all_five_and_offsets_only_selected_body(self):
+        comp = photo_comp()
+        macro = Node()
+        macro.GetAttrs = lambda: {'TOOLS_RegID': 'MacroOperator'}
+        macro.SetAttrs = lambda attrs: comp.nodes.update({attrs['TOOLS_Name']: macro})
+        macro.Refresh = lambda: macro.values.update(
+            {key: ctrl['INP_Default'] for key, ctrl in macro.UserControls.items()})
+        comp.AddTool = MagicMock(return_value=macro)
+        context = dict(comp.nodes, DigestLayout=macro, Point=lambda x,y:(x,y))
+        def position(i):
+            expr = comp.nodes[f'body_{i:02d}'].Center.SetExpression.call_args.args[0]
+            return eval(expr, context)
+        for i in range(1,6):
+            comp.nodes[f'body_{i:02d}'].Center.SetExpression.side_effect = None
+        update_composition(comp, articles(), body_gap_pixels=100)
+        initial = [position(i) for i in range(1,6)]
+        macro.SetInput('GapPx', 120)
+        macro.SetInput('Offset03', -50)
+        for i, (x, y) in enumerate(initial, 1):
+            self.assertEqual(position(i)[0], x)
+            self.assertAlmostEqual((y-position(i)[1])*2160, -30 if i == 3 else 20)
+            comp.nodes[f'title_{i:02d}'].Center.SetExpression.assert_not_called()
+        update_composition(comp, articles(), body_gap_pixels=80)
+        comp.AddTool.assert_called_once()
+        self.assertEqual(macro.GapPx, 80)
+        self.assertEqual(macro.Offset03, 0)
 
     def test_unsupported_photo_transform_is_not_silently_ignored(self):
         comp=photo_comp()

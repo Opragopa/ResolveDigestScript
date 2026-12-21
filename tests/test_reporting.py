@@ -15,6 +15,7 @@ class ReportingTests(unittest.TestCase):
         with patch('sys.argv', ['resolve_digest', 'digest.docx']), \
              patch('resolve_digest.main.retry_pending', return_value=''), \
              patch('resolve_digest.main.parse_docx', return_value=[]), \
+             patch('resolve_digest.main.current_project'), \
              patch('resolve_digest.main.download_digest', return_value=([], ['HTTP 403'], Path('report.txt'))), \
              patch('resolve_digest.main.report_diagnostic', return_value='Saved') as report, \
              patch('resolve_digest.main.update_composition') as update, \

@@ -88,6 +88,8 @@ class ProgressWorkflowTests(unittest.TestCase):
             scope['_report_error'] = MagicMock()
             with patch('resolve_digest.progress.create_progress', return_value=progress), \
                  patch.object(fusion, 'current_timeline_composition', return_value=comp), \
+                 patch.object(fusion, 'current_project'), \
+                 patch('resolve_digest.inspector.target_composition', return_value=comp) as target, \
                  patch.object(fusion, 'update_composition') as update, \
                  patch('resolve_digest.docx_parser.parse_docx', return_value=items), \
                  patch('resolve_digest.output.digest_output_directory', return_value=Path(directory)), \
@@ -95,6 +97,7 @@ class ProgressWorkflowTests(unittest.TestCase):
                        return_value=([Path(directory) / 'photo_01.jpg'], ['https://example.test/a.jpg']),
                        side_effect=download_error):
                 scope['run']()
+                self.assertEqual(target.call_count, update.call_count)
                 return progress, update, scope['_report_error']
 
     def test_success_disables_cancel_before_fusion_write(self):

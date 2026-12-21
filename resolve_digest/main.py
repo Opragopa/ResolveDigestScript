@@ -7,7 +7,8 @@ from pathlib import Path
 
 from .downloads import download_digest
 from .docx_parser import DocumentFormatError, parse_docx
-from .fusion import current_timeline_composition, update_composition
+from .fusion import current_project, update_composition
+from .inspector import target_composition
 from .reporting import report_diagnostic, retry_pending
 
 
@@ -24,6 +25,9 @@ def main() -> int:
         if retry_status:
             print(retry_status)
         articles = parse_docx(args.docx)
+        if not args.dry_run:
+            initial = current_project().GetCurrentTimeline()
+            timeline_id = initial.GetUniqueId() if initial else ""
         downloaded, failures, report = download_digest(articles, args.cache)
         print(f"Отчёт загрузки: {report}")
         if failures:
@@ -34,7 +38,8 @@ def main() -> int:
         if args.dry_run:
             print("READY: DOCX and all five images are valid; Resolve was not changed.")
             return 0
-        update_composition(current_timeline_composition(args.clip_name), downloaded, body_gap_pixels=args.body_gap, constrain_to_photo=True)
+        comp = target_composition(args.docx, args.clip_name, timeline_id)
+        update_composition(comp, downloaded, body_gap_pixels=args.body_gap, constrain_to_photo=True)
         print("DONE: five title/body/image groups updated in Fusion.")
         return 0
     except Exception as error:

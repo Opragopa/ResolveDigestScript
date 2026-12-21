@@ -3,11 +3,11 @@ from __future__ import annotations
 
 import os
 import math
-import re
 import sys
 from pathlib import Path
 
 from .models import DownloadedArticle
+from .typography import prevent_hanging_russian_prepositions
 
 
 class ResolveUpdateError(RuntimeError):
@@ -44,21 +44,6 @@ def validate_composition(comp):
             group.append(node)
         nodes.append(group)
     return nodes
-
-
-# A non-breaking space is supported by Text+ and is more reliable there than a
-# manual newline: Fusion may reflow text after a frame or font change.
-_RUSSIAN_PREPOSITION = re.compile(
-    r"(?iu)(?<![\w\u00A0])"
-    r"(в|во|к|ко|с|со|у|о|об|обо|от|до|на|за|по|из|изо|"
-    r"для|без|над|под|перед|при|про|через|между|и|а|но|же|ли|бы|да|ни)"
-    r"[ \t]+(?=\S)"
-)
-
-
-def prevent_hanging_russian_prepositions(text: str) -> str:
-    """Keep a Russian preposition with the following word during Text+ reflow."""
-    return _RUSSIAN_PREPOSITION.sub(lambda match: f"{match.group(1)}\u00a0", text)
 
 
 def _input_value(tool, name: str):
@@ -271,7 +256,53 @@ def _install_gap_control(body, gap):
     _set_input(body, "DigestGap", gap)
 
 
-def body_layout_plan(title, body, comp, title_name, gap_pixels, sample_frame=14, photo_limits=None):
+def _layout_macro(comp, gap):
+    """One disconnected controller. No image connections or title edits."""
+    name = "DigestLayout"
+    macro = comp.FindTool(name)
+    if macro is None:
+        flow = getattr(getattr(comp, "CurrentFrame", None), "FlowView", None)
+        pos = flow.GetPosTable(comp.FindTool("body_01")) if flow else None
+        x, y = (pos[1] - 2, pos[2]) if pos else (-32768, -32768)
+        macro = comp.AddTool("MacroOperator", x, y)
+        if not macro:
+            raise ResolveUpdateError("Fusion не создал макрос DigestLayout.")
+        macro.SetAttrs({"TOOLS_Name": name})
+        controls = {}
+        for i in range(6):
+            key = f"Offset{i:02d}" if i else "GapPx"
+            controls[key] = {
+                "LINKS_Name": f"Новость {i} (± px)" if i else "Общий отступ (px)",
+                "LINKID_DataType": "Number", "INPID_InputControl": "SliderControl",
+                "ICS_ControlPage": "Digest", "INP_Integer": True,
+                "INP_Default": 0 if i else 80,
+                "INP_MinScale": -150 if i else 0, "INP_MaxScale": 150 if i else 300,
+                "INP_MinAllowed": -1000 if i else 0, "INP_MaxAllowed": 1000,
+            }
+        macro.UserControls = controls
+        macro.Refresh()
+        macro = comp.FindTool(name)
+    if (not macro or macro.GetAttrs().get("TOOLS_RegID") != "MacroOperator"
+            or any(_input_value(macro, key) is None for key in
+                   ["GapPx", *(f"Offset{i:02d}" for i in range(1, 6))])):
+        raise ResolveUpdateError("Имя DigestLayout занято или Fusion не создал регуляторы макроса.")
+    # In the Edit title, OffsetXX is an expression driven by a published
+    # absolute gap. Writing the offset itself would break that connection.
+    inspector = comp.FindTool("DigestTitle")
+    _set_input(macro, "GapPx", gap)
+    for i in range(1, 6):
+        if inspector is not None:
+            _set_input(inspector, f"Gap{i:02d}", gap)
+            offset = getattr(macro, f"Offset{i:02d}")
+            expression = f"DigestValues.Gap{i:02d} - DigestLayout.GapPx"
+            if offset.GetExpression() != expression and offset.SetExpression(expression) is False:
+                raise ResolveUpdateError("Не удалось привязать отступ к Inspector.")
+        else:
+            _set_input(macro, f"Offset{i:02d}", 0)
+
+
+def body_layout_plan(title, body, comp, title_name, gap_pixels, sample_frame=14, photo_limits=None,
+                     macro=False):
     """Measure before setting an expression; never reference body's own output.
 
     Supplied template: text is static, title/body share downstream transforms,
@@ -303,20 +334,20 @@ def body_layout_plan(title, body, comp, title_name, gap_pixels, sample_frame=14,
     top_offset = body_rect[3] / body_height - y
     new_top = title_rect[1] - gap
     new_bottom = new_top - (body_rect[3] - body_rect[1])
-    if new_bottom < 0 or new_top > body_height:
+    if photo_limits is None and (new_bottom < 0 or new_top > body_height):
         raise ResolveUpdateError("Описание не помещается под заголовком: уменьшите Size или отступ title/body.")
     if photo_limits is not None:
         bottom, top = photo_limits
-        if new_bottom < bottom - 1 or new_top > top + 1:
+        if min(title_rect[1], top) - (body_rect[3] - body_rect[1]) < bottom - 1:
             raise ResolveUpdateError(
-                f"body под {title_name} не помещается в высоту фотографии при отступе {gap:g} px. "
-                "Положение title и размеры шрифтов сохранены. Уменьшите отступ, "
-                "сократите описание или вручную уменьшите Size у body.")
-    # A negative gap compensates for transparent padding in Text+'s DoD.
-    # Reading a custom input on body is safe; reading body.Output is cyclic.
-    _install_gap_control(body, gap)
-    body_name = title_name.replace("title_", "body_", 1)
-    live_gap = f"{body_name}.DigestGap / {body_height:.12g}"
+                f"body под {title_name} не помещается даже без отступа. "
+                "Сократите описание или вручную уменьшите Size у body.")
+    if macro:
+        live_gap = f"(DigestLayout.GapPx + DigestLayout.Offset{title_name[-2:]}) / {body_height:.12g}"
+    else:
+        _install_gap_control(body, gap)
+        body_name = title_name.replace("title_", "body_", 1)
+        live_gap = f"{body_name}.DigestGap / {body_height:.12g}"
     expression = (
         f"Point({x:.12g}, {title_name}.Output.DataWindow[2] / "
         f"{title_name}.Output.Height - ({live_gap}) - ({top_offset:.12g}))"
@@ -391,18 +422,38 @@ def fit_photo_text_pair(comp, title, body, index, gap):
                             photo_limits=(bottom, top))
 
 
-def _layout_plans(comp, nodes, gap, constrain_to_photo):
-    return [fit_photo_text_pair(comp, title, body, index, gap) if constrain_to_photo
-            else body_layout_plan(title, body, comp, f"title_{index:02d}", gap)
-            for index, (title, body, _) in enumerate(nodes, start=1)]
-
-
-def _verify_photo_layout(comp, nodes, gap):
-    for index, (title, body, _) in enumerate(nodes, start=1):
-        _, height = _text_frame_size(title, comp)
+def _layout_limits(comp, nodes):
+    """Keep one common gap range when any photo is too short for its text."""
+    photos, frames = [], []
+    fits = True
+    for index, (title, body, _) in enumerate(nodes, 1):
+        height = _text_frame_size(title, comp)[1]
         bottom, top = photo_vertical_limits(comp, index, height)
         tr, br = _text_bounds(title, 14), _text_bounds(body, 14)
-        if br[3] > top + 1 or br[1] < bottom - 1 or abs(tr[1] - br[3] - gap) > 2:
+        if min(tr[1], top) - (br[3] - br[1]) < bottom:
+            fits = False
+        photos.append((bottom, top))
+        frames.append((0, height))
+    return photos if fits else frames
+
+
+def _layout_plans(comp, nodes, gap, constrain_to_photo):
+    macro = callable(getattr(comp, "AddTool", None))
+    limits = _layout_limits(comp, nodes) if constrain_to_photo else [None] * len(nodes)
+    plans = [body_layout_plan(title, body, comp, f"title_{index:02d}", gap,
+                              photo_limits=limits[index-1], macro=macro)
+             for index, (title, body, _) in enumerate(nodes, 1)]
+    if macro:
+        _layout_macro(comp, gap)
+    return plans, limits
+
+
+def _verify_photo_layout(nodes, gap, limits):
+    for index, (title, body, _) in enumerate(nodes, start=1):
+        bottom, top = limits[index-1]
+        tr, br = _text_bounds(title, 14), _text_bounds(body, 14)
+        target = min(top, max(bottom + br[3] - br[1], tr[1] - gap))
+        if br[3] > top + 1 or br[1] < bottom - 1 or abs(br[3] - target) > 2:
             raise ResolveUpdateError(
                 f"Fusion не подтвердил отступ/границы текста в новости {index}. "
                 "Проверьте выражения Center и отмените группу верстки через Undo.")
@@ -418,11 +469,11 @@ def reflow_composition(comp, gap_pixels=80.):
         if callable(getattr(comp, "StartUndo", None)) and callable(getattr(comp, "EndUndo", None)):
             comp.StartUndo("Resolve Digest — верстка")
             started = True
-        plans = _layout_plans(comp, nodes, gap, True)
+        plans, limits = _layout_plans(comp, nodes, gap, True)
         for center, expression in plans:
             if center.SetExpression(expression) is False:
                 raise ResolveUpdateError("Fusion отклонил выражение отступа body.")
-        _verify_photo_layout(comp, nodes, gap)
+        _verify_photo_layout(nodes, gap, limits)
     finally:
         if started:
             comp.EndUndo(True)
@@ -458,7 +509,7 @@ def _find_required(comp, node_name: str):
 
 def update_composition(comp, articles: list[DownloadedArticle], body_gap_pixels=None,
                        constrain_to_photo=False) -> None:
-    """Replace five reserved node groups, leaving the Fusion graph untouched."""
+    """Update five slots and their layout controller without rewiring media."""
     if len(articles) != 5:
         raise ResolveUpdateError("Для обновления требуется ровно пять новостей.")
     if body_gap_pixels is not None:
@@ -497,7 +548,7 @@ def update_composition(comp, articles: list[DownloadedArticle], body_gap_pixels=
             # rendering. Keep one undo group, but measure after unlocking.
             comp.Unlock()
             locked = False
-            plans = _layout_plans(comp, nodes, gap, constrain_to_photo)
+            plans, limits = _layout_plans(comp, nodes, gap, constrain_to_photo)
             comp.Lock()
             locked = True
             for center_input, expression in plans:
@@ -506,7 +557,7 @@ def update_composition(comp, articles: list[DownloadedArticle], body_gap_pixels=
             if constrain_to_photo:
                 comp.Unlock()
                 locked = False
-                _verify_photo_layout(comp, nodes, gap)
+                _verify_photo_layout(nodes, gap, limits)
     finally:
         try:
             if locked:
@@ -517,10 +568,15 @@ def update_composition(comp, articles: list[DownloadedArticle], body_gap_pixels=
                 comp.EndUndo(True)
 
 
-def current_project():
+def resolve_host():
     resolve = _resolve_instance
     if resolve is None:
         resolve = _resolve_api().scriptapp("Resolve")
+    return resolve
+
+
+def current_project():
+    resolve = resolve_host()
     manager = resolve.GetProjectManager() if resolve is not None else None
     project = manager.GetCurrentProject() if manager is not None else None
     if not project:
@@ -564,17 +620,21 @@ def render_current_timeline(output_dir: Path, preset_name: str) -> None:
         raise ResolveUpdateError("Could not start Resolve render job.")
 
 
-def current_timeline_composition(clip_name: str | None = None):
+def current_timeline_composition(clip_name: str | None = None, *, optional=False):
     project = current_project()
     timeline = project.GetCurrentTimeline()
     if not timeline:
+        if optional:
+            return None
         raise ResolveUpdateError("Open the target Resolve project and timeline first.")
     clips = timeline.GetItemListInTrack("video", 1) or []
     if clip_name:
         clips = [clip for clip in clips if clip.GetName() == clip_name]
     for clip in clips:
         comp = clip.GetFusionCompByIndex(1)
-        if comp:
+        if comp and (not optional or comp.FindTool("title_01")):
             return comp
+    if optional:
+        return None
     selector = f" named '{clip_name}'" if clip_name else ""
     raise ResolveUpdateError(f"No Fusion composition found on video track 1{selector}.")

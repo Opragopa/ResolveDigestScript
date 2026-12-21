@@ -53,7 +53,7 @@ $update.Text = 'Проверять обновления с GitHub при зап�
 $update.SetBounds(20, 185, 600, 28)
 $update.Checked = [bool]$prefs.auto_update
 $help = New-Object System.Windows.Forms.Label
-$help.Text = 'Заголовки и размеры шрифтов сохраняются. Под заголовком перемещается только body с выбранным отступом.'
+$help.Text = 'Чтобы двигать только описания, нажмите «Отступы в Edit». Кнопка «Применить» заново верстает выпуск и сбрасывает индивидуальные поправки.'
 $help.SetBounds(20, 230, 600, 48)
 $version = New-Object System.Windows.Forms.Label
 $version.Text = [string]$prefs.update_status
@@ -62,6 +62,14 @@ $version.Font = New-Object System.Drawing.Font('Segoe UI', 9)
 $check = New-Object System.Windows.Forms.Button
 $check.Text = 'Проверить обновления'
 $check.SetBounds(20, 282, 220, 32)
+$editGaps = New-Object System.Windows.Forms.Button
+$editGaps.Text = 'Отступы в Edit'
+$editGaps.SetBounds(400, 282, 220, 32)
+$editGaps.Add_Click({
+    $script:result = @{action='edit_gaps'}
+    $form.DialogResult = 'OK'
+    $form.Close()
+})
 $check.Add_Click({
     $script:result = @{action='check_updates'; docx=$path.Text; clip_name=''; body_gap_pixels=[double]$gap.Value; layout_only=$only.Checked; auto_update=$update.Checked}
     $form.DialogResult = 'OK'
@@ -84,7 +92,7 @@ $start.Add_Click({
     $form.DialogResult = 'OK'
     $form.Close()
 })
-$form.Controls.AddRange(@($label, $path, $browse, $gapLabel, $gap, $only, $update, $help, $check, $version, $start, $cancel))
+$form.Controls.AddRange(@($label, $path, $browse, $gapLabel, $gap, $only, $update, $help, $check, $version, $editGaps, $start, $cancel))
 try {
     if ($form.ShowDialog() -eq 'OK') { [Console]::Out.Write(($script:result | ConvertTo-Json -Compress)) }
 } finally { $form.Dispose() }
