@@ -2,12 +2,16 @@
 from __future__ import annotations
 
 from pathlib import Path
+import hashlib
 import json
+import tempfile
 import time
 from urllib.parse import urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
+
+from .direct import configure_route
 
 IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp")
 HEADERS = {"User-Agent": "ResolveDigestScript/1.0 (+local editorial automation)"}
@@ -24,23 +28,37 @@ def _get(client, url, *, label, notify=None, referer=None):
     headers = dict(HEADERS)
     if referer:
         headers["Referer"] = referer
+    switch = False
     for attempt in range(1, MAX_ATTEMPTS + 1):
+        direct = configure_route(client, url, switch=switch)
+        switch = False
+        route = "напрямую через сетевой адаптер" if direct else "системный маршрут"
         if notify:
-            notify(f"{label}: попытка {attempt}/{MAX_ATTEMPTS}")
+            notify(f"{label}: попытка {attempt}/{MAX_ATTEMPTS}, {route}")
         response = None
         delay = 2 ** attempt
         try:
-            response = client.get(url, headers=headers, timeout=(15, 60))
+            response = client.get(url, headers=headers, timeout=(6 if direct else 15, 60))
             response.raise_for_status()
+            # Older urllib3 versions may return a short body without raising.
+            length = response.headers.get("Content-Length")
+            if (isinstance(length, str) and length.isdecimal()
+                    and not response.headers.get("Content-Encoding")
+                    and not response.headers.get("Transfer-Encoding")
+                    and len(response.content) < int(length)):
+                raise requests.exceptions.ChunkedEncodingError("Incomplete response")
             return response
         except requests.exceptions.SSLError as error:
             if "CERTIFICATE_VERIFY_FAILED" in str(error).upper():
                 raise ImageExtractionError(f"Ошибка проверки HTTPS-сертификата: {url}") from error
             failure = error
             reason = "Обрыв защищённого HTTPS-соединения"
-        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as error:
+            switch = True
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError,
+                requests.exceptions.ChunkedEncodingError, requests.exceptions.ContentDecodingError) as error:
             failure = error
             reason = "Сервер не ответил вовремя или соединение прервалось"
+            switch = True
         except requests.exceptions.HTTPError as error:
             failure = error
             status = response.status_code
@@ -60,6 +78,9 @@ def _get(client, url, *, label, notify=None, referer=None):
             raise ImageExtractionError(f"Ошибка загрузки: {url}: {error}") from error
         if response is not None:
             response.close()
+        if switch:
+            reason += f" ({route}, {type(failure).__name__})"
+            headers = {**headers, "Connection": "close", "Accept-Encoding": "identity"}
         if attempt == MAX_ATTEMPTS:
             raise ImageExtractionError(f"{reason}. Выполнено попыток: {MAX_ATTEMPTS}.\n{url}") from failure
         print(f"Resolve Digest: {reason}; retry {attempt + 1}/{MAX_ATTEMPTS}: {url}")
@@ -199,6 +220,33 @@ def download_article_image(article_url: str, photo_number: int, destination: Pat
     return image_url
 
 
+def _replace_file(path, data):
+    tmp = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    pending = Path(tmp.name)
+    try:
+        with tmp:
+            tmp.write(data)
+        pending.replace(path)
+    finally:
+        pending.unlink(missing_ok=True)
+
+
+def _photo_key(article_url, image_url, content):
+    digest = hashlib.sha256()
+    digest.update(json.dumps([article_url, image_url]).encode())
+    digest.update(content)
+    return digest.hexdigest()
+
+
+def _cached(path, article_url, image_url, key):
+    try:
+        if not key or not 0 <= time.time() - path.stat().st_mtime < 86400:
+            return False
+        return key == _photo_key(article_url, image_url, path.read_bytes())
+    except OSError:
+        return False
+
+
 def download_all_article_images(article_url: str, destination_dir: Path,
                                 session: requests.Session | None = None,
                                 on_progress=None, on_error=None) -> tuple[list[Path], list[str]]:
@@ -218,16 +266,26 @@ def download_all_article_images(article_url: str, destination_dir: Path,
         on_progress(0, len(urls), f"Найдено фотографий: {len(urls)}")
     destination_dir.mkdir(parents=True, exist_ok=True)
 
-    # Do not let images left by an earlier run extend the new Loader sequence.
-    for stale in destination_dir.glob("photo_*.jpg"):
-        if stale.is_file():
-            stale.unlink()
+    manifest = destination_dir / ".digest-photos.json"
+    try:
+        keys = json.loads(manifest.read_text(encoding="utf-8"))
+        if not isinstance(keys, dict):
+            keys = {}
+    except (OSError, ValueError):
+        keys = {}
 
     paths: list[Path] = []
     saved_urls: list[str] = []
     for frame, image_url in enumerate(urls, start=1):
+        path = destination_dir / f"photo_{frame:02d}.jpg"
         if on_progress:
             on_progress(frame - 1, len(urls), f"Загрузка фото {frame}/{len(urls)}")
+        if _cached(path, article_url, image_url, keys.get(path.name)):
+            paths.append(path)
+            saved_urls.append(image_url)
+            if on_progress:
+                on_progress(frame, len(urls), f"Фото {frame} проверено на диске")
+            continue
         def image_status(message):
             if on_progress:
                 on_progress(frame - 1, len(urls), message)
@@ -245,8 +303,9 @@ def download_all_article_images(article_url: str, destination_dir: Path,
                 close = getattr(response, "close", None)
                 if close:
                     close()
-            path = destination_dir / f"photo_{frame:02d}.jpg"
-            path.write_bytes(content)
+            _replace_file(path, content)
+            keys[path.name] = _photo_key(article_url, image_url, content)
+            _replace_file(manifest, json.dumps(keys).encode())
             paths.append(path)
             saved_urls.append(image_url)
         except (ImageExtractionError, OSError) as error:
@@ -256,4 +315,10 @@ def download_all_article_images(article_url: str, destination_dir: Path,
                 print(f"Не скачано фото {frame}: {image_url}: {error}")
         if on_progress:
             on_progress(frame, len(urls), f"Обработано фото {frame}/{len(urls)}; сохранено: {len(paths)}")
+    # Only trim the previous Loader sequence after a complete replacement.
+    if len(paths) == len(urls):
+        current = set(paths)
+        for stale in destination_dir.glob("photo_*.jpg"):
+            if stale not in current and stale.stem[6:].isdigit() and stale.is_file():
+                stale.unlink()
     return paths, saved_urls

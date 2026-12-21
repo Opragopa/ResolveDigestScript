@@ -6,9 +6,63 @@ from unittest.mock import patch, MagicMock
 import requests
 
 from resolve_digest.article_images import _client, _get, ImageExtractionError, download_all_article_images
+from resolve_digest.direct import DirectAdapter
 
 
 class ArticleImageClientTests(unittest.TestCase):
+    @patch('resolve_digest.direct.sys.platform', 'win32')
+    @patch('resolve_digest.direct.physical_interface', return_value=9)
+    @patch('resolve_digest.article_images.time.sleep')
+    def test_direct_then_system_then_direct_for_spbstu(self, sleep, interface):
+        routes = []
+        def fetch(url, **kwargs):
+            routes.append(isinstance(session.get_adapter(url), DirectAdapter))
+            if len(routes) == 1:
+                raise requests.exceptions.ConnectTimeout()
+            if len(routes) == 2:
+                raise requests.exceptions.SSLError('UNEXPECTED_EOF_WHILE_READING')
+            return MagicMock()
+
+        with _client() as session, patch.object(session, 'get', side_effect=fetch):
+            _get(session, 'https://www.spbstu.ru/news/', label='Статья')
+            _get(session, 'https://www.spbstu.ru/photo.jpg', label='Фото')
+            _get(session, 'https://www.spbstu.ru.example.test/news', label='Статья')
+        self.assertEqual(routes, [True, False, True, True, False])
+        interface.assert_called_once()
+
+    @patch('resolve_digest.article_images.time.sleep')
+    def test_truncated_response_retries_without_compression(self, sleep):
+        session = MagicMock()
+        short = MagicMock(headers={'Content-Length': '20'}, content=b'short')
+        session.get.side_effect = [requests.exceptions.ChunkedEncodingError(), short, MagicMock()]
+        _get(session, 'https://example.test/a.jpg', label='Фото')
+        short.close.assert_called_once()
+        self.assertEqual(session.get.call_count, 3)
+        self.assertEqual(session.get.call_args.kwargs['headers']['Accept-Encoding'], 'identity')
+
+    def test_resume_only_recent_matching_intact_files(self):
+        urls = ['https://example.test/a.jpg', 'https://example.test/b.jpg']
+        response = MagicMock(headers={'Content-Type': 'image/jpeg'}, content=b'photo')
+        with tempfile.TemporaryDirectory() as folder, patch(
+            'resolve_digest.article_images.article_image_urls', return_value=urls
+        ), patch('resolve_digest.article_images._get', return_value=response) as get:
+            def download():
+                return download_all_article_images('https://example.test/news', Path(folder))[0]
+            paths = download()
+            self.assertEqual(download(), paths)
+            self.assertEqual(get.call_count, 2)
+            paths[0].write_bytes(b'wrong')
+            download()
+            self.assertEqual(get.call_count, 3)
+            urls[1] += '?new'
+            get.side_effect = ImageExtractionError('offline')
+            self.assertEqual(download(), paths[:1])
+            self.assertEqual(paths[1].read_bytes(), b'photo')
+            get.side_effect = None
+            with patch('resolve_digest.article_images.time.time', return_value=paths[0].stat().st_mtime + 86401):
+                self.assertEqual(download(), paths)
+            self.assertEqual(get.call_count, 6)
+
     def test_timeout_retries_and_reports_attempts(self):
         session = MagicMock()
         response = MagicMock()
