@@ -50,16 +50,20 @@ def configure_route(client, url, *, switch=False):
             or parsed.scheme != "https" or parsed.netloc not in
             ("www.spbstu.ru", "spbstu.ru", "media.spbstu.ru")):
         return False
+    prefix = f"https://{parsed.netloc}/"
+    previous = client.adapters.get(prefix)
+    # Let Windows apply the user's TUN routing rules first. Never replace
+    # adapters installed by the caller or start PowerShell on a healthy path.
+    if not switch:
+        return isinstance(previous, DirectAdapter)
+    if isinstance(previous, DirectAdapter):
+        client.adapters.pop(prefix).close()
+        return False
+    if previous is not None:
+        return False
     if not hasattr(client, "_digest_interface"):
         client._digest_interface = physical_interface()
     if not client._digest_interface:
         return False
-    prefix = f"https://{parsed.netloc}/"
-    previous = client.adapters.get(prefix)
-    if previous is None or switch:
-        adapter = (HTTPAdapter() if isinstance(previous, DirectAdapter)
-                   else DirectAdapter(client._digest_interface))
-        client.mount(prefix, adapter)
-        if previous is not None:
-            previous.close()
-    return isinstance(client.adapters[prefix], DirectAdapter)
+    client.mount(prefix, DirectAdapter(client._digest_interface))
+    return True

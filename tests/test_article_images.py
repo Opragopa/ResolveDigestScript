@@ -13,7 +13,7 @@ class ArticleImageClientTests(unittest.TestCase):
     @patch('resolve_digest.direct.sys.platform', 'win32')
     @patch('resolve_digest.direct.physical_interface', return_value=9)
     @patch('resolve_digest.article_images.time.sleep')
-    def test_direct_then_system_then_direct_for_spbstu(self, sleep, interface):
+    def test_system_then_direct_then_system_for_spbstu(self, sleep, interface):
         routes = []
         def fetch(url, **kwargs):
             routes.append(isinstance(session.get_adapter(url), DirectAdapter))
@@ -27,8 +27,30 @@ class ArticleImageClientTests(unittest.TestCase):
             _get(session, 'https://www.spbstu.ru/news/', label='Статья')
             _get(session, 'https://www.spbstu.ru/photo.jpg', label='Фото')
             _get(session, 'https://www.spbstu.ru.example.test/news', label='Статья')
-        self.assertEqual(routes, [True, False, True, True, False])
+        self.assertEqual(routes, [False, True, False, False, False])
         interface.assert_called_once()
+
+    @patch('resolve_digest.direct.sys.platform', 'win32')
+    @patch('resolve_digest.direct.physical_interface')
+    def test_working_tun_rules_do_not_require_interface_lookup(self, interface):
+        with _client() as session, patch.object(session, 'get'):
+            for host in ('www.spbstu.ru', 'media.spbstu.ru'):
+                url = f'https://{host}/news/'
+                _get(session, url, label='Статья')
+                self.assertIs(session.get_adapter(url), session.adapters['https://'])
+        interface.assert_not_called()
+
+    @patch('resolve_digest.direct.sys.platform', 'win32')
+    @patch('resolve_digest.direct.physical_interface', return_value=9)
+    @patch('resolve_digest.article_images.time.sleep')
+    def test_working_direct_fallback_is_reused_per_host(self, sleep, interface):
+        with _client() as session, patch.object(session, 'get', side_effect=[
+                requests.exceptions.SSLError('EOF'), MagicMock(), MagicMock()]):
+            _get(session, 'https://www.spbstu.ru/news/', label='Статья')
+            photo = 'https://www.spbstu.ru/photo.jpg'
+            _get(session, photo, label='Фото')
+            self.assertIsInstance(session.get_adapter(photo), DirectAdapter)
+            self.assertIs(session.get_adapter('https://media.spbstu.ru/'), session.adapters['https://'])
 
     @patch('resolve_digest.article_images.time.sleep')
     def test_truncated_response_retries_without_compression(self, sleep):

@@ -13,12 +13,14 @@ def download_digest(articles, cache, session=None, on_progress=None):
     lines = ["Отчёт загрузки Resolve Digest"]
     downloaded, failures = [], []
 
-    def save_report():
-        report.write_text("\n".join(lines) + "\n", encoding="utf-8-sig")
+    def save_report(status=None):
+        snapshot = lines + ([status] if status else [])
+        report.write_text("\n".join(snapshot) + "\n", encoding="utf-8-sig")
 
-    save_report()
+    lines.append(f"Прочитано новостей из DOCX: {len(articles)}")
     for index, article in enumerate(articles, start=1):
         lines.append(f"\nНовость {index}: {article.title}\n{article.url}")
+        save_report(f"Загрузка фотографий новости {index} из {len(articles)}…")
 
         def progress(done, total, message):
             if on_progress:
